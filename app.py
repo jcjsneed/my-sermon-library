@@ -156,6 +156,52 @@ def render_documents(api, sid, docs):
                     flash('Attachment removed.')
 
 
+def record_actions(api, records, table, scope, label, detail, blocked=lambda r: False):
+    """List first; open a form only when explicitly requested."""
+    state = 'active_' + scope
+    if st.button('Add new ' + label, key=scope+'_add', type='primary'):
+        st.session_state[state] = 'new'
+        st.rerun()
+    if not records:
+        st.info('No matching records.')
+    for r in records:
+        rid = r['id']
+        with st.container(border=True):
+            a,b,c = st.columns([5,1,1])
+            with a:
+                st.text(detail(r))
+            if b.button('Edit', key=scope+'_edit_'+rid):
+                st.session_state[state] = rid
+                st.rerun()
+            if c.button('Delete', key=scope+'_delete_'+rid):
+                st.session_state['delete_'+scope] = rid
+                st.rerun()
+            if st.session_state.get('delete_'+scope)==rid:
+                if blocked(r):
+                    st.warning('This record has linked engagements or documents. Remove those links first to protect your history.')
+                else:
+                    st.warning('Permanently delete this '+label+'?')
+                    if st.button('Confirm deletion',key=scope+'_confirm_'+rid):
+                        api.remove(table,rid)
+                        st.session_state.pop('delete_'+scope,None)
+                        if st.session_state.get(state)==rid:
+                            st.session_state.pop(state,None)
+                        flash('Record deleted.')
+                if st.button('Cancel deletion',key=scope+'_canceldelete_'+rid):
+                    st.session_state.pop('delete_'+scope,None)
+                    st.rerun()
+    active=st.session_state.get(state)
+    if active is None:
+        return False,None
+    if active!='new' and not any(r['id']==active for r in records):
+        st.caption('Clear your search to return to the selected record.')
+        return False,None
+    if st.button('Close form / cancel editing',key=scope+'_close'):
+        st.session_state.pop(state,None)
+        st.rerun()
+    return True,None if active=='new' else active
+
+
 def render_sermons(api, sermons, history, docs, stats):
     st.header('Sermon Library')
     st.caption('Add each sermon once, then reuse it at as many churches as needed.')
@@ -163,7 +209,10 @@ def render_sermons(api, sermons, history, docs, stats):
     matches = find_matches(sermons,q,['title','scripture','supporting_scriptures','topic','series'])
     if q and not matches:
         st.warning('No matching sermons. Clear the search to view your library.')
-    sid = pick(matches,'Choose a sermon or add a new one',sermon_label,'sermon_select',allow_new=True)
+    opened,sid = record_actions(api,matches,'sermons','sermons','sermon',
+        lambda r: sermon_label(r)+' · '+str(stats['frequency'][r['id']])+' preached',
+        lambda r: any(h['sermon_id']==r['id'] for h in history) or any(d['sermon_id']==r['id'] for d in docs))
+    if not opened: return
     old = next((s for s in sermons if s['id']==sid),{})
     prefix = 'sform_'+str(sid)+'_'
     with st.form('sermon_'+str(sid),clear_on_submit=not bool(sid)):
@@ -184,7 +233,8 @@ def render_sermons(api, sermons, history, docs, stats):
             if not fields['title']:
                 st.error('Sermon title is required.')
             else:
-                api.save('sermons',fields,sid)
+                saved=api.save('sermons',fields,sid)
+                st.session_state['active_sermons']=saved['id']
                 flash('Sermon saved. Select it from the library to attach documents.')
     if sid:
         preached=[h for h in history if h['sermon_id']==sid and h['status']=='preached']
@@ -192,22 +242,15 @@ def render_sermons(api, sermons, history, docs, stats):
         st.subheader('Churches and dates this sermon was preached')
         show_history(preached,'No previous preaching records for this sermon.')
         render_documents(api,sid,docs)
-        if not any(h['sermon_id']==sid for h in history) and not any(d['sermon_id']==sid for d in docs):
-            with st.expander('Remove unused sermon'):
-                if st.checkbox('I want to permanently remove this unused sermon',key='dels_'+sid):
-                    if st.button('Delete sermon',key='delbtns_'+sid):
-                        api.remove('sermons',sid)
-                        st.session_state.pop('sermon_select',None)
-                        flash('Sermon removed.')
-    st.subheader('Sermon directory')
-    display_rows([{**s,'times':stats['frequency'][s['id']]} for s in matches],S_COLS)
 
 
 def render_churches(api, churches, history):
     st.header('Church Directory')
     q=st.text_input('Find a church by name, location or pastor')
     matches=find_matches(churches,q,['name','city','state','pastor','country'])
-    cid=pick(matches,'Choose a church or add a new one',church_label,'church_select',allow_new=True)
+    opened,cid=record_actions(api,matches,'churches','churches','church',church_label,
+        lambda r: any(h['church_id']==r['id'] for h in history))
+    if not opened: return
     old=next((c for c in churches if c['id']==cid),{})
     prefix='cform_'+str(cid)+'_'
     with st.form('church_'+str(cid),clear_on_submit=not bool(cid)):
@@ -222,6 +265,7 @@ def render_churches(api, churches, history):
                 st.error('Church name is required.')
             else:
                 api.save('churches',fields,cid)
+                st.session_state['active_churches']=saved['id']
                 flash('Church saved.')
     if cid:
         done=[h for h in history if h['church_id']==cid and h['status']=='preached']
@@ -231,19 +275,6 @@ def render_churches(api, churches, history):
         show_history(done,'No previous preaching records at this church.')
         st.subheader('Upcoming and other engagements')
         show_history([h for h in history if h['church_id']==cid and h['status']!='preached'])
-        if not any(h['church_id']==cid for h in history):
-            with st.expander('Remove unused church'):
-                if st.checkbox('I want to permanently remove this unused church',key='delc_'+cid):
-                    if st.button('Delete church',key='delbtnc_'+cid):
-                        api.remove('churches',cid)
-                        st.session_state.pop('church_select',None)
-                        flash('Church removed.')
-    rows=[]
-    for c in matches:
-        done=[h for h in history if h['church_id']==c['id'] and h['status']=='preached']
-        rows.append({**c,'times':len(done),'last':done[0]['engagement_date'] if done else ''})
-    st.subheader('All matching churches')
-    display_rows(rows,C_COLS)
 
 
 def render_engagements(api, sermons, churches, history, planned=False):
@@ -252,7 +283,12 @@ def render_engagements(api, sermons, churches, history, planned=False):
     if not sermons or not churches:
         st.info('First add at least one sermon and one church in the library and directory.')
         return
-    eid=pick(options,'Choose an engagement to edit or add a new one',lambda h: f"{h['engagement_date']} · {h['sermon_title']} · {h['church_name']}",'eng_select_'+str(planned),allow_new=True)
+    scope='planned' if planned else 'history'
+    q=st.text_input('Search engagements',key=scope+'_search')
+    options=find_matches(options,q,['engagement_date','sermon_title','church_name','service','occasion','status'])
+    opened,eid=record_actions(api,options,'preaching_history',scope,'engagement',
+        lambda h: f"{h['engagement_date']} · {h['sermon_title']} · {h['church_name']}\n{h.get('service') or ''} · {h.get('occasion') or 'No occasion'} · {h['status']}")
+    if not opened: return
     old=next((h for h in history if h['id']==eid),{})
     prefix='eng_'+str(planned)+'_'+str(eid)+'_'
     # Selectors are deliberately outside a form so the prior warning updates immediately.
@@ -273,22 +309,12 @@ def render_engagements(api, sermons, churches, history, planned=False):
         if st.form_submit_button('Save engagement',type='primary'):
             if status=='preached' and day>date.today():
                 st.error('A future engagement should be marked Planned.')
+            elif status!='cancelled' and any(h['id']!=eid and h['status']!='cancelled' and h['sermon_id']==sid and h['church_id']==cid and h['engagement_date']==day.isoformat() and (h.get('service') or '').strip().casefold()==service.strip().casefold() for h in history):
+                st.error('An engagement already exists for this sermon, church, date and service. Edit the existing record instead.')
             else:
                 api.save('preaching_history',{'sermon_id':sid,'church_id':cid,'engagement_date':day.isoformat(),'service':service.strip(),'occasion':occasion.strip(),'status':status,'notes':notes.strip()},eid)
+                st.session_state.pop('active_'+scope,None)
                 flash('Engagement saved.')
-    if eid:
-        with st.expander('Remove engagement'):
-            if st.checkbox('Confirm permanent removal of this record',key=prefix+'confirm'):
-                if st.button('Delete record',key=prefix+'delete'):
-                    api.remove('preaching_history',eid)
-                    st.session_state.pop('eng_select_'+str(planned),None)
-                    flash('Engagement removed.')
-    st.subheader('Planned engagements' if planned else 'All engagements')
-    if planned:
-        overdue=[h for h in options if h['engagement_date']<date.today().isoformat()]
-        if overdue:
-            st.caption(f'{len(overdue)} past planned engagement(s) need a status update.')
-    show_history(sorted(options,key=lambda h:h['engagement_date'],reverse=not planned))
 
 
 def render_dashboard(sermons,churches,history,stats):
@@ -385,6 +411,7 @@ def main():
         clear_private_state()
         st.rerun()
     page=st.sidebar.radio('Navigation',PAGES)
+    st.sidebar.caption('Version 1.1')
     st.sidebar.caption('All records are stored in your private Supabase account.')
     st.title('My Sermon Library')
     if 'notice' in st.session_state:
